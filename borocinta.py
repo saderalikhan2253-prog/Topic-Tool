@@ -1,6 +1,12 @@
+import io
 import streamlit as st
 import requests
+import pandas as pd
 from datetime import datetime, timedelta, timezone
+from docx import Document
+from docx.shared import Pt, RGBColor
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 # YouTube API Key (Streamlit > Settings > Secrets থেকে আসে)
 API_KEY = st.secrets["API_KEY"]
@@ -44,10 +50,77 @@ def call_api(url, params):
     return data
 
 
+def add_hyperlink(paragraph, url, text):
+    """Add a clickable link to a Word paragraph."""
+    r_id = paragraph.part.relate_to(
+        url, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", is_external=True
+    )
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("r:id"), r_id)
+    run = OxmlElement("w:r")
+    rpr = OxmlElement("w:rPr")
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "0563C1")
+    underline = OxmlElement("w:u")
+    underline.set(qn("w:val"), "single")
+    rpr.append(color)
+    rpr.append(underline)
+    run.append(rpr)
+    t = OxmlElement("w:t")
+    t.text = text
+    run.append(t)
+    link.append(run)
+    paragraph._p.append(link)
+
+
+def make_word(results, info):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(11)
+    doc.add_heading("Boro Cinta – Viral Topics", level=1)
+    doc.add_paragraph(info)
+    for n, r in enumerate(results, 1):
+        doc.add_heading(f"{n}. {r['Title']}", level=3)
+        p = doc.add_paragraph()
+        p.add_run("Views: ").bold = True
+        p.add_run(f"{r['Views']:,}    ")
+        p.add_run("Subscribers: ").bold = True
+        p.add_run(f"{r['Subscribers']:,}    ")
+        p.add_run("Published: ").bold = True
+        p.add_run(r["Published"])
+        p = doc.add_paragraph()
+        p.add_run("Keyword: ").bold = True
+        p.add_run(r["Keyword"])
+        p = doc.add_paragraph()
+        p.add_run("Link: ").bold = True
+        add_hyperlink(p, r["URL"], r["URL"])
+        if r["Description"]:
+            d = doc.add_paragraph(r["Description"])
+            d.runs[0].font.color.rgb = RGBColor(0x66, 0x66, 0x66)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def make_excel(results):
+    df = pd.DataFrame(results)[["Title", "Views", "Subscribers", "Published", "Keyword", "URL", "Description"]]
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Viral Topics")
+        ws = writer.sheets["Viral Topics"]
+        for col, width in zip("ABCDEFG", [60, 12, 13, 12, 30, 45, 60]):
+            ws.column_dimensions[col].width = width
+        for row in range(2, len(df) + 2):
+            cell = ws[f"F{row}"]
+            cell.hyperlink = cell.value
+            cell.style = "Hyperlink"
+    return buf.getvalue()
+
+
 # Fetch Data Button
 if st.button("Fetch Data"):
     start_date = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
     all_results = []
+    seen = set()
 
     for keyword in keywords:
         st.write(f"Searching for keyword: {keyword}")
@@ -79,8 +152,11 @@ if st.button("Fetch Data"):
 
         for video in videos:
             vid = video["id"]["videoId"]
+            if vid in seen:  # same video found by two keywords: keep it once
+                continue
             subs = subs_by_channel.get(video["snippet"]["channelId"], 0)
             if subs < max_subs:
+                seen.add(vid)
                 all_results.append({
                     "Keyword": keyword,
                     "Title": video["snippet"].get("title", "N/A"),
@@ -88,21 +164,48 @@ if st.button("Fetch Data"):
                     "URL": f"https://www.youtube.com/watch?v={vid}",
                     "Views": views_by_video.get(vid, 0),
                     "Subscribers": subs,
+                    "Published": video["snippet"].get("publishedAt", "")[:10],
                 })
 
-    # Display results
-    if all_results:
-        all_results.sort(key=lambda r: r["Views"], reverse=True)
-        st.success(f"Found {len(all_results)} results across all keywords!")
-        for result in all_results:
+    all_results.sort(key=lambda r: r["Views"], reverse=True)
+    # Keep results so they stay on screen when a download button is clicked
+    st.session_state["results"] = all_results
+    st.session_state["info"] = (
+        f"Searched on {datetime.now().strftime('%d %B %Y')} · last {int(days)} days · "
+        f"channels under {int(max_subs):,} subscribers · {len(keywords)} keywords"
+    )
+
+# Display results
+if "results" in st.session_state:
+    results = st.session_state["results"]
+    if results:
+        st.success(f"Found {len(results)} results across all keywords!")
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        col1, col2 = st.columns(2)
+        col1.download_button(
+            "📄 Download Word (.docx)",
+            data=make_word(results, st.session_state["info"]),
+            file_name=f"Viral_Topics_{today}.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        col2.download_button(
+            "📊 Download Excel (.xlsx)",
+            data=make_excel(results),
+            file_name=f"Viral_Topics_{today}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        for result in results:
             st.markdown(
                 f"**Title:** {result['Title']}  \n"
                 f"**Keyword:** {result['Keyword']}  \n"
                 f"**Description:** {result['Description']}  \n"
                 f"**URL:** [Watch Video]({result['URL']})  \n"
                 f"**Views:** {result['Views']:,}  \n"
-                f"**Subscribers:** {result['Subscribers']:,}"
+                f"**Subscribers:** {result['Subscribers']:,}  \n"
+                f"**Published:** {result['Published']}"
             )
             st.write("---")
     else:
-        st.warning(f"No results found for channels with fewer than {max_subs:,} subscribers.")
+        st.warning("No results found for channels under the subscriber limit.")
